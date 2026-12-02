@@ -52,6 +52,9 @@ type service struct {
 
 	mu          sync.Mutex
 	lastTargets []discovery.Container // containers we touched on the last apply
+	// noComment is set once a kernel lacks the xt_comment match; rules then go in unlabelled.
+	// The label is informational only: clearing flushes the whole chain.
+	noComment bool
 }
 
 func (s *service) Start(ctx context.Context) error {
@@ -223,9 +226,8 @@ func (s *service) installMemberRules(ctx context.Context, member discovery.Conta
 					"-d", ip.String(),
 					"--dport", strconv.Itoa(int(port.Number)),
 					"-j", "DROP",
-					"-m", "comment", "--comment", comment,
 				}
-				if _, _, err := s.enterer.Run(ctx, member.PID, "iptables", args...); err != nil {
+				if err := s.addRule(ctx, member, args, comment); err != nil {
 					return fmt.Errorf("add rule peer=%s ip=%s port=%d/%s: %w",
 						peer.Name, ip, port.Number, port.Protocol, err)
 				}
@@ -237,6 +239,22 @@ func (s *service) installMemberRules(ctx context.Context, member discovery.Conta
 		slog.String("member", member.Name),
 		slog.Int("peers", len(peers)))
 	return nil
+}
+
+// addRule appends a rule labelled with comment, or unlabelled on kernels without the comment match.
+func (s *service) addRule(ctx context.Context, member discovery.Container, args []string, comment string) error {
+	if !s.noComment {
+		labelled := append(append([]string{}, args...), "-m", "comment", "--comment", comment)
+		_, stderr, err := s.enterer.Run(ctx, member.PID, "iptables", labelled...)
+		if err == nil || !strings.Contains(string(stderr), "Extension comment") {
+			return err
+		}
+		s.logger.WarnContext(ctx, "iptables comment match unavailable; adding rules without labels",
+			slog.String("member", member.Name))
+		s.noComment = true
+	}
+	_, _, err := s.enterer.Run(ctx, member.PID, "iptables", args...)
+	return err
 }
 
 func otherGroupContainers(groups [][]discovery.Container, exceptIdx int) []discovery.Container {
