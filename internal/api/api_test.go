@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -325,6 +326,18 @@ func TestApplyKeepsIptablesRulesUntilSwap(t *testing.T) {
 	}, ops.ops)
 }
 
+// A failed tc clear must not leave the previous partitions' drops installed.
+func TestApplyClearsIptablesWhenTCClearFails(t *testing.T) {
+	ops := &opLog{}
+	svc := newTestServiceWithOps(ops)
+	svc.cfg.TC = fakeTC{ops: ops, clearErr: errors.New("tc broken")}
+
+	require.Error(t, svc.Apply(context.Background(), namedPartitionState("ordered")))
+
+	require.Contains(t, ops.ops, "iptables.clear")
+	require.NotContains(t, ops.ops, "iptables.apply")
+}
+
 func getStateETag(t *testing.T, svc *service) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
@@ -517,7 +530,8 @@ func (f fakeIptables) Clear(context.Context) error {
 }
 
 type fakeTC struct {
-	ops *opLog
+	ops      *opLog
+	clearErr error
 }
 
 func (fakeTC) Start(context.Context) error { return nil }
@@ -528,7 +542,7 @@ func (f fakeTC) Apply(context.Context, []backend.ResolvedShaping) error {
 }
 func (f fakeTC) Clear(context.Context) error {
 	f.ops.add("tc.clear")
-	return nil
+	return f.clearErr
 }
 
 type fakeConntrack struct {
