@@ -428,10 +428,12 @@ func (s *service) applyLocked(ctx context.Context, desired state.State) error {
 		return fmt.Errorf("resolve shaping: %w", err)
 	}
 
-	// Clear stale rules before conntrack teardown. Old partition drops can
-	// otherwise block the FIN/RST packets emitted by the flush step below.
-	if err := s.clearLocked(ctx); err != nil {
-		return fmt.Errorf("clear previous state: %w", err)
+	// Keep the old iptables rules until Apply swaps in the new set, so a PUT
+	// never opens a partition that stays in the desired state. The flush
+	// below only tears down connections of the new partitions; a pair the
+	// old rules still drop has no live connection whose FIN/RST must escape.
+	if err := s.cfg.TC.Clear(ctx); err != nil {
+		return fmt.Errorf("clear previous shaping: %w", err)
 	}
 
 	// Flush BEFORE installing drop rules so `ss -K`'s FIN/RST can escape

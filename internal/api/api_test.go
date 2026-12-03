@@ -309,7 +309,9 @@ func TestGetStateDeepCopiesIsolations(t *testing.T) {
 	require.Equal(t, state.ScopeCLP2P, current.Isolations[0].Scope[0])
 }
 
-func TestApplyClearsPreviousStateBeforeConntrackFlush(t *testing.T) {
+// iptables.Apply swaps rule sets itself; clearing first would open every
+// partition for the length of the reinstall.
+func TestApplyKeepsIptablesRulesUntilSwap(t *testing.T) {
 	ops := &opLog{}
 	svc := newTestServiceWithOps(ops)
 
@@ -317,7 +319,6 @@ func TestApplyClearsPreviousStateBeforeConntrackFlush(t *testing.T) {
 
 	require.Equal(t, []string{
 		"tc.clear",
-		"iptables.clear",
 		"conntrack.flush",
 		"iptables.apply",
 		"tc.apply",
