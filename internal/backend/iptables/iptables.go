@@ -296,7 +296,7 @@ func (s *service) addRule(ctx context.Context, member discovery.Container, args 
 	if !s.noComment {
 		labelled := append(append([]string{}, args...), "-m", "comment", "--comment", comment)
 		_, stderr, err := s.enterer.Run(ctx, member.PID, "iptables", labelled...)
-		if err == nil || !strings.Contains(string(stderr), "Extension comment") {
+		if err == nil || !missingCommentMatch(string(stderr)) {
 			return err
 		}
 		s.logger.WarnContext(ctx, "iptables comment match unavailable; adding rules without labels",
@@ -305,6 +305,12 @@ func (s *service) addRule(ctx context.Context, member discovery.Container, args 
 	}
 	_, _, err := s.enterer.Run(ctx, member.PID, "iptables", args...)
 	return err
+}
+
+// missingCommentMatch matches the kernel ("Extension comment revision 0 not supported") and the
+// libxtables ("Couldn't load match `comment'") wordings for an unavailable comment match.
+func missingCommentMatch(stderr string) bool {
+	return strings.Contains(stderr, "Extension comment") || strings.Contains(stderr, "match `comment'")
 }
 
 func otherGroupContainers(groups [][]discovery.Container, exceptIdx int) []discovery.Container {
