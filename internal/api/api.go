@@ -1,17 +1,20 @@
 // Package api exposes the disruptoor HTTP API and reconciles desired
 // state against the live system. Every PUT /v1/state replaces the entire
-// applied state: the new state is resolved against Docker, stale backend
-// rules are cleared, then the new state is applied in order (conntrack
-// flush → iptables → tc).
+// applied state: the new state is resolved against Docker, then applied in
+// order (conntrack flush → iptables → tc).
 //
-// The clear-before-flush and flush-before-iptables ordering is intentional.
-// Old drop rules must be removed before `ss -K` runs, and `ss -K` inside
+// The flush-before-iptables ordering is intentional. `ss -K` inside
 // conntrack.Flush kills established sockets, which makes the kernel emit
-// FIN/RST to the peer. If we installed OUTPUT DROP rules first, those
+// FIN/RST to the peer. If we installed the new DROP rules first, those
 // teardown packets would be dropped by our own chain and the peer would
 // keep us in its connected-peer list until app-layer keepalives expire
 // (minutes on most CL/EL clients). Flushing first lets the teardown
-// escape; OUTPUT DROP then closes the door against new connections.
+// escape; the DROP rules then close the door against new connections.
+//
+// The previous iptables rules stay installed until iptables.Apply swaps in
+// the new rule set, so a PUT never opens a partition it keeps. They cannot
+// block the flush's FIN/RST: the flush only targets the new partitions'
+// pairs, and a pair the old rules already drop has no live connection.
 //
 // Failure mode: on any apply error, all backends are cleared so the
 // system ends up in a known-empty state; the user is expected to re-PUT.
@@ -428,10 +431,13 @@ func (s *service) applyLocked(ctx context.Context, desired state.State) error {
 		return fmt.Errorf("resolve shaping: %w", err)
 	}
 
-	// Clear stale rules before conntrack teardown. Old partition drops can
-	// otherwise block the FIN/RST packets emitted by the flush step below.
-	if err := s.clearLocked(ctx); err != nil {
-		return fmt.Errorf("clear previous state: %w", err)
+	// Keep the old iptables rules until Apply swaps in the new set, so a PUT
+	// never opens a partition that stays in the desired state. The flush
+	// below only tears down connections of the new partitions; a pair the
+	// old rules still drop has no live connection whose FIN/RST must escape.
+	if err := s.cfg.TC.Clear(ctx); err != nil {
+		_ = s.clearLocked(ctx)
+		return fmt.Errorf("clear previous shaping: %w", err)
 	}
 
 	// Flush BEFORE installing drop rules so `ss -K`'s FIN/RST can escape
