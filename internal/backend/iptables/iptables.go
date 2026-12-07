@@ -61,9 +61,12 @@ type service struct {
 	enterer        netns.Enterer
 	recoverTargets func(ctx context.Context) ([]discovery.Container, error)
 
-	mu          sync.Mutex
-	lastTargets []discovery.Container // containers whose chains may hold rules
-	active      int                   // index into chainSets of the set holding the current rules
+	mu sync.Mutex
+	// dirty[i] lists the containers whose chainSets[i] chains may hold rules.
+	// A container leaves it only once those chains are flushed: both sets
+	// stay jumped to, so a forgotten rule would keep dropping traffic.
+	dirty  [2][]discovery.Container
+	active int // index into chainSets of the set holding the current rules
 	// noComment is set once a kernel lacks the xt_comment match; rules then go in unlabelled.
 	// The label is informational only: clearing flushes the whole chain.
 	noComment bool
@@ -108,15 +111,23 @@ func (s *service) Apply(ctx context.Context, plan []backend.ResolvedPartition) e
 		}
 	}
 
-	old := chainSets[s.active]
-	next := chainSets[1-s.active]
+	oldIdx, nextIdx := s.active, 1-s.active
+	old, next := chainSets[oldIdx], chainSets[nextIdx]
 	newTargets := backend.AllTargets(plan)
 
+	// The idle set holds no applied rules, but an apply or clear that failed
+	// may have left some there on containers outside this plan; ensureSet
+	// only flushes the plan's own members, so flush the others first.
+	stale := subtractTargets(s.dirty[nextIdx], newTargets)
+	remaining, err := s.clearTargetsLocked(ctx, stale, next)
 	// Record the cleanup surface BEFORE we mutate any container's netfilter
 	// state: if we fail partway through, Clear() must still reach every
 	// chain we touched as well as the ones still holding the old rules.
-	oldTargets := s.lastTargets
-	s.lastTargets = unionTargets(oldTargets, newTargets)
+	// The plan's entries come first so a restarted member's new PID wins.
+	s.dirty[nextIdx] = unionTargets(newTargets, remaining)
+	if err != nil {
+		return fmt.Errorf("clear leftovers: %w", err)
+	}
 
 	for _, target := range newTargets {
 		if err := s.ensureSet(ctx, target, next); err != nil {
@@ -128,12 +139,14 @@ func (s *service) Apply(ctx context.Context, plan []backend.ResolvedPartition) e
 			return fmt.Errorf("partition %q: %w", p.Name, err)
 		}
 	}
-	s.active = 1 - s.active
+	s.active = nextIdx
 
-	if err := s.clearTargetsLocked(ctx, s.lastTargets, old); err != nil {
+	// Also flush the plan's members, which may carry rules in the old set
+	// from before a restart of disruptoor.
+	s.dirty[oldIdx], err = s.clearTargetsLocked(ctx, unionTargets(newTargets, s.dirty[oldIdx]), old)
+	if err != nil {
 		return fmt.Errorf("clear previous: %w", err)
 	}
-	s.lastTargets = newTargets
 	return nil
 }
 
@@ -141,31 +154,34 @@ func (s *service) Clear(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var firstErr error
-	for _, set := range chainSets {
-		if err := s.clearTargetsLocked(ctx, s.lastTargets, set); err != nil && firstErr == nil {
+	for i, set := range chainSets {
+		remaining, err := s.clearTargetsLocked(ctx, s.dirty[i], set)
+		s.dirty[i] = remaining
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	if firstErr != nil {
-		return firstErr
-	}
-	s.lastTargets = nil
-	return nil
+	return firstErr
 }
 
-func (s *service) clearTargetsLocked(ctx context.Context, targets []discovery.Container, set chainSet) error {
+// clearTargetsLocked flushes set's chains on every target and returns the
+// targets it could not flush, which may still hold rules, with the first
+// error.
+func (s *service) clearTargetsLocked(ctx context.Context, targets []discovery.Container, set chainSet) ([]discovery.Container, error) {
+	var remaining []discovery.Container
 	var firstErr error
 	for _, c := range targets {
 		if err := s.flushSetBestEffort(ctx, c, set); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
+			remaining = append(remaining, c)
 			continue
 		}
 		s.logger.InfoContext(ctx, "removed partition rules",
 			slog.String("member", c.Name), slog.String("chain", set.out))
 	}
-	return firstErr
+	return remaining, firstErr
 }
 
 // ensureSet idempotently creates set's chains in the target's filter table,
@@ -287,6 +303,21 @@ func unionTargets(a, b []discovery.Container) []discovery.Container {
 		}
 		seen[c.ID] = true
 		out = append(out, c)
+	}
+	return out
+}
+
+// subtractTargets returns the containers in a whose ID is not in b.
+func subtractTargets(a, b []discovery.Container) []discovery.Container {
+	drop := make(map[string]bool, len(b))
+	for _, c := range b {
+		drop[c.ID] = true
+	}
+	var out []discovery.Container
+	for _, c := range a {
+		if !drop[c.ID] {
+			out = append(out, c)
+		}
 	}
 	return out
 }

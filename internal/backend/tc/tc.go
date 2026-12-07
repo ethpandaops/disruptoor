@@ -80,13 +80,9 @@ func (s *service) Apply(ctx context.Context, plan []backend.ResolvedShaping) err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, c := range s.lastTargets {
-		if s.delRootBestEffort(ctx, c) {
-			s.logger.InfoContext(ctx, "removed shaping",
-				slog.String("container", c.Name))
-		}
+	if err := s.removeLocked(ctx); err != nil {
+		return err
 	}
-	s.lastTargets = nil
 
 	if len(plan) == 0 {
 		return nil
@@ -132,13 +128,27 @@ func (s *service) Apply(ctx context.Context, plan []backend.ResolvedShaping) err
 func (s *service) Clear(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.removeLocked(ctx)
+}
+
+// removeLocked deletes the root qdisc of every shaped container. A container
+// whose delete failed stays in lastTargets, so the next Apply or Clear
+// retries it instead of forgetting shaping that may still be installed.
+func (s *service) removeLocked(ctx context.Context) error {
+	var remaining []discovery.Container
 	for _, c := range s.lastTargets {
-		if s.delRootBestEffort(ctx, c) {
-			s.logger.InfoContext(ctx, "removed shaping",
-				slog.String("container", c.Name))
+		if !s.delRootBestEffort(ctx, c) {
+			remaining = append(remaining, c)
+			continue
 		}
+		s.logger.InfoContext(ctx, "removed shaping",
+			slog.String("container", c.Name))
 	}
-	s.lastTargets = nil
+	s.lastTargets = remaining
+	if len(remaining) > 0 {
+		return fmt.Errorf("remove shaping: tc qdisc del failed on %d container(s), including %s",
+			len(remaining), remaining[0].Name)
+	}
 	return nil
 }
 
@@ -212,8 +222,8 @@ func netemSpec(sh backend.ResolvedShaping) []string {
 // "no such file" error tc returns when there's nothing to delete. Returns
 // true when the kernel is now in a clean state (qdisc deleted or never
 // existed), false when the delete itself errored and a partial qdisc tree
-// may still be in place — callers use the return to decide whether to
-// emit a "removed shaping" INFO line on the teardown path.
+// may still be in place — the teardown path keeps such a container to
+// retry later and logs "removed shaping" only for the others.
 func (s *service) delRootBestEffort(ctx context.Context, c discovery.Container) bool {
 	if c.PID == 0 {
 		return true
@@ -222,9 +232,11 @@ func (s *service) delRootBestEffort(ctx context.Context, c discovery.Container) 
 	if err == nil {
 		return true
 	}
-	// tc exits 2 when there's no qdisc to delete on Linux.
+	// tc exits 2 when there's no qdisc to delete on Linux. Exit 1 is tc's
+	// "Cannot find device" or nsenter's missing /proc/<pid>/ns/net: the
+	// container is gone, and its qdisc with it.
 	exit := runner.ExitCode(err)
-	if exit == 2 {
+	if exit == 2 || exit == 1 {
 		return true
 	}
 	s.logger.DebugContext(ctx, "tc qdisc del failed",

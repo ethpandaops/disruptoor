@@ -15,10 +15,17 @@ import (
 )
 
 // recorder is a netns.Enterer that records every iptables call as "pid: args".
-type recorder struct{ calls []string }
+// With failFlush set, every flush fails as a canceled command would.
+type recorder struct {
+	calls     []string
+	failFlush bool
+}
 
 func (r *recorder) Run(_ context.Context, pid int, _ string, args ...string) ([]byte, []byte, error) {
 	r.calls = append(r.calls, strings.Join(append([]string{itoa(pid) + ":"}, args...), " "))
+	if r.failFlush && args[0] == "-F" {
+		return nil, nil, context.Canceled
+	}
 	return nil, nil, nil
 }
 
@@ -79,4 +86,32 @@ func TestReapplyInstallsBeforeFlushing(t *testing.T) {
 	require.NoError(t, svc.Apply(context.Background(), nil))
 	require.NotEqual(t, -1, index(rec.calls, "1: -F DISRUPTOOR"))
 	require.NotEqual(t, -1, index(rec.calls, "2: -F DISRUPTOOR-IN"))
+}
+
+// Rules that a failed flush left behind are flushed by the next Apply even
+// when their containers are not in its plan, and are never forgotten.
+func TestFailedFlushIsRetried(t *testing.T) {
+	rec := &recorder{}
+	svc := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), rec, nil)
+	a, b := beacon("a", 1, "10.0.0.1"), beacon("b", 2, "10.0.0.2")
+	c, d := beacon("c", 3, "10.0.0.3"), beacon("d", 4, "10.0.0.4")
+	require.NoError(t, svc.Apply(context.Background(), partition(a, b))) // rules in DISRUPTOOR-B
+
+	rec.failFlush = true
+	require.Error(t, svc.Apply(context.Background(), nil))
+	require.Error(t, svc.Clear(context.Background()))
+
+	rec.failFlush = false
+	rec.calls = nil
+	require.NoError(t, svc.Apply(context.Background(), partition(c, d))) // fills DISRUPTOOR-B again
+	for _, want := range []string{"1: -F DISRUPTOOR-B", "1: -F DISRUPTOOR-B-IN", "2: -F DISRUPTOOR-B"} {
+		require.NotEqual(t, -1, index(rec.calls, want), "%s missing from %v", want, rec.calls)
+	}
+	require.Less(t, index(rec.calls, "1: -F DISRUPTOOR-B"),
+		index(rec.calls, "3: -A DISRUPTOOR-B -p tcp -d 10.0.0.4 --dport 9000 -j DROP -m comment --comment disruptoor:runs"))
+
+	rec.calls = nil
+	require.NoError(t, svc.Clear(context.Background()))
+	require.NotEqual(t, -1, index(rec.calls, "3: -F DISRUPTOOR-B"))
+	require.Equal(t, -1, index(rec.calls, "1: -F DISRUPTOOR-B"), "a's chains were flushed already")
 }
