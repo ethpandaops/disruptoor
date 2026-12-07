@@ -90,3 +90,21 @@ func TestClearRetriesExitOneOnLiveContainer(t *testing.T) {
 	require.NoError(t, svc.Clear(context.Background()))
 	require.Empty(t, k.qdisc[1])
 }
+
+// A container startup recovery could not clean is retried, so later requests
+// report the failure instead of succeeding while shaping stays installed.
+func TestStartKeepsContainersItCouldNotClean(t *testing.T) {
+	alpha := discovery.Container{ID: "alpha", Name: "alpha", PID: 1}
+	k := &kernel{qdisc: map[int]string{1: "netem"}, delErr: exitError(1)}
+	svc := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), k,
+		func(context.Context) ([]discovery.Container, error) { return []discovery.Container{alpha}, nil })
+	svc.(*service).gone = func(int) bool { return false }
+
+	require.NoError(t, svc.Start(context.Background()))
+	require.Error(t, svc.Clear(context.Background()))
+	require.Error(t, svc.Apply(context.Background(), nil))
+
+	k.delErr = nil
+	require.NoError(t, svc.Clear(context.Background()))
+	require.Empty(t, k.qdisc[1])
+}

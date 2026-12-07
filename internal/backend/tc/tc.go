@@ -8,8 +8,8 @@ package tc
 
 import (
 	"context"
-	"fmt"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -79,8 +79,21 @@ func (s *service) Start(ctx context.Context) error {
 			slog.String("error", err.Error()))
 		return nil
 	}
+	// A container whose qdisc could not be removed is kept, so the next
+	// apply or clear retries it and reports the failure instead of 200.
+	var remaining []discovery.Container
 	for _, c := range targets {
-		s.delRootBestEffort(ctx, c)
+		if !s.delRootBestEffort(ctx, c) {
+			remaining = append(remaining, c)
+		}
+	}
+	s.mu.Lock()
+	s.lastTargets = remaining
+	s.mu.Unlock()
+	if len(remaining) > 0 {
+		s.logger.WarnContext(ctx, "startup recovery: tc qdisc del failed; retrying on the next apply or clear",
+			slog.Int("containers", len(remaining)),
+			slog.String("first", remaining[0].Name))
 	}
 	s.logger.InfoContext(ctx, "startup recovery complete",
 		slog.Int("containers", len(targets)))
