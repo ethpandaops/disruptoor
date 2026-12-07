@@ -18,6 +18,9 @@
 //
 // Failure mode: on any apply error, all backends are cleared so the
 // system ends up in a known-empty state; the user is expected to re-PUT.
+// A PUT or clear runs to the end even if its client hangs up, and a
+// backend that fails to remove rules keeps their containers so the next
+// apply or clear retries them.
 package api
 
 import (
@@ -242,7 +245,10 @@ func (s *service) handlePutState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.applyLocked(r.Context(), desired); err != nil {
+	// Once started, the apply and its rollback run to the end even if the
+	// client hangs up: a canceled context would fail every later command,
+	// rollback included, and leave rules GET no longer reports.
+	if err := s.applyLocked(context.WithoutCancel(r.Context()), desired); err != nil {
 		// applyLocked invokes clearLocked on every failure path so the
 		// kernel ends up in a known-empty state; reflect that in s.applied
 		// so GET /v1/state stops advertising the previous desired state.
@@ -262,7 +268,8 @@ func (s *service) handlePutState(w http.ResponseWriter, r *http.Request) {
 func (s *service) handleClear(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.clearLocked(r.Context()); err != nil {
+	// Clear to the end even if the client hangs up; see handlePutState.
+	if err := s.clearLocked(context.WithoutCancel(r.Context())); err != nil {
 		// Same truthfulness reasoning as handlePutState: the kernel may now
 		// hold a partially-cleared mix that doesn't match s.applied, so
 		// stop advertising the prior state.

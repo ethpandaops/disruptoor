@@ -8,8 +8,11 @@ package tc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 
@@ -43,7 +46,15 @@ func NewService(logger *slog.Logger, enterer netns.Enterer, recoverTargets func(
 		enterer:        enterer,
 		recoverTargets: recoverTargets,
 		iface:          DefaultIface,
+		gone:           netnsGone,
 	}
+}
+
+// netnsGone reports whether pid's network namespace no longer exists: the
+// container exited, and its qdiscs went with it.
+func netnsGone(pid int) bool {
+	_, err := os.Stat(fmt.Sprintf("/proc/%d/ns/net", pid))
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 type service struct {
@@ -51,6 +62,8 @@ type service struct {
 	enterer        netns.Enterer
 	recoverTargets func(ctx context.Context) ([]discovery.Container, error)
 	iface          string
+	// gone reports whether a container's network namespace no longer exists.
+	gone func(pid int) bool
 
 	mu          sync.Mutex
 	lastTargets []discovery.Container
@@ -66,8 +79,21 @@ func (s *service) Start(ctx context.Context) error {
 			slog.String("error", err.Error()))
 		return nil
 	}
+	// A container whose qdisc could not be removed is kept, so the next
+	// apply or clear retries it and reports the failure instead of 200.
+	var remaining []discovery.Container
 	for _, c := range targets {
-		s.delRootBestEffort(ctx, c)
+		if !s.delRootBestEffort(ctx, c) {
+			remaining = append(remaining, c)
+		}
+	}
+	s.mu.Lock()
+	s.lastTargets = remaining
+	s.mu.Unlock()
+	if len(remaining) > 0 {
+		s.logger.WarnContext(ctx, "startup recovery: tc qdisc del failed; retrying on the next apply or clear",
+			slog.Int("containers", len(remaining)),
+			slog.String("first", remaining[0].Name))
 	}
 	s.logger.InfoContext(ctx, "startup recovery complete",
 		slog.Int("containers", len(targets)))
@@ -80,13 +106,9 @@ func (s *service) Apply(ctx context.Context, plan []backend.ResolvedShaping) err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, c := range s.lastTargets {
-		if s.delRootBestEffort(ctx, c) {
-			s.logger.InfoContext(ctx, "removed shaping",
-				slog.String("container", c.Name))
-		}
+	if err := s.removeLocked(ctx); err != nil {
+		return err
 	}
-	s.lastTargets = nil
 
 	if len(plan) == 0 {
 		return nil
@@ -132,13 +154,27 @@ func (s *service) Apply(ctx context.Context, plan []backend.ResolvedShaping) err
 func (s *service) Clear(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.removeLocked(ctx)
+}
+
+// removeLocked deletes the root qdisc of every shaped container. A container
+// whose delete failed stays in lastTargets, so the next Apply or Clear
+// retries it instead of forgetting shaping that may still be installed.
+func (s *service) removeLocked(ctx context.Context) error {
+	var remaining []discovery.Container
 	for _, c := range s.lastTargets {
-		if s.delRootBestEffort(ctx, c) {
-			s.logger.InfoContext(ctx, "removed shaping",
-				slog.String("container", c.Name))
+		if !s.delRootBestEffort(ctx, c) {
+			remaining = append(remaining, c)
+			continue
 		}
+		s.logger.InfoContext(ctx, "removed shaping",
+			slog.String("container", c.Name))
 	}
-	s.lastTargets = nil
+	s.lastTargets = remaining
+	if len(remaining) > 0 {
+		return fmt.Errorf("remove shaping: tc qdisc del failed on %d container(s), including %s",
+			len(remaining), remaining[0].Name)
+	}
 	return nil
 }
 
@@ -212,8 +248,8 @@ func netemSpec(sh backend.ResolvedShaping) []string {
 // "no such file" error tc returns when there's nothing to delete. Returns
 // true when the kernel is now in a clean state (qdisc deleted or never
 // existed), false when the delete itself errored and a partial qdisc tree
-// may still be in place — callers use the return to decide whether to
-// emit a "removed shaping" INFO line on the teardown path.
+// may still be in place — the teardown path keeps such a container to
+// retry later and logs "removed shaping" only for the others.
 func (s *service) delRootBestEffort(ctx context.Context, c discovery.Container) bool {
 	if c.PID == 0 {
 		return true
@@ -222,9 +258,12 @@ func (s *service) delRootBestEffort(ctx context.Context, c discovery.Container) 
 	if err == nil {
 		return true
 	}
-	// tc exits 2 when there's no qdisc to delete on Linux.
+	// tc exits 2 when there's no qdisc to delete on Linux. Exit 1 also
+	// covers failures that leave the qdisc in place (nsenter without
+	// privileges, a container without the interface), so it counts as
+	// clean only when the container's network namespace is gone.
 	exit := runner.ExitCode(err)
-	if exit == 2 {
+	if exit == 2 || (exit == 1 && s.gone(c.PID)) {
 		return true
 	}
 	s.logger.DebugContext(ctx, "tc qdisc del failed",

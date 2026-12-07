@@ -295,10 +295,25 @@ func (s *service) qualify(key string) string {
 	return s.cfg.LabelPrefix + key
 }
 
+// qualifyMatch prefixes short keys. A short key and its prefixed form name
+// the same label, and keys AND together, so the label must take one of the
+// values both list: only their common values are kept.
 func (s *service) qualifyMatch(m map[string][]string) map[string][]string {
 	out := make(map[string][]string, len(m))
 	for k, v := range m {
-		out[s.qualify(k)] = v
+		key := s.qualify(k)
+		prev, dup := out[key]
+		if !dup {
+			out[key] = v
+			continue
+		}
+		both := []string{}
+		for _, value := range v {
+			if containsString(prev, value) {
+				both = append(both, value)
+			}
+		}
+		out[key] = both
 	}
 	return out
 }

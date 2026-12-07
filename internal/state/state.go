@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // Scope values control which port classes a disruption applies to. The
@@ -36,8 +37,14 @@ const (
 var (
 	tcTimeRe = regexp.MustCompile(`(?i)^\d+(\.\d+)?(us|usec|usecs|ms|msec|msecs|s|sec|secs)$`)
 	lossRe   = regexp.MustCompile(`^(\d+(?:\.\d+)?)%?$`)
-	tcRateRe = regexp.MustCompile(`(?i)^\d+(\.\d+)?([kmgt]i?)?(bit|bps)$`)
+	tcRateRe = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)([kmgt]i?)?(bit|bps)$`)
 )
+
+// tcRatePrefix is tc's multiplier for each rate unit prefix.
+var tcRatePrefix = map[string]float64{
+	"": 1, "k": 1e3, "ki": 1 << 10, "m": 1e6, "mi": 1 << 20,
+	"g": 1e9, "gi": 1 << 30, "t": 1e12, "ti": 1 << 40,
+}
 
 // State is the full desired disruption state for an enclave.
 type State struct {
@@ -93,7 +100,9 @@ type Shaping struct {
 // Selector picks a set of containers by label match. The zero value matches
 // nothing. All=true is the universal selector ("everything in this enclave").
 // Match holds label-key → allowed-values (multiple values OR together,
-// multiple keys AND together).
+// multiple keys AND together). A key without a dot and its prefixed form
+// name the same label and AND together too: the label must take a value
+// both list, so different values select nothing.
 type Selector struct {
 	All   bool                `json:"-"`
 	Match map[string][]string `json:"-"`
@@ -292,8 +301,21 @@ func (sh Shaping) validate() error {
 			return fmt.Errorf("loss %q: above 100%%", sh.Loss)
 		}
 	}
-	if sh.Bandwidth != "" && !tcRateRe.MatchString(sh.Bandwidth) {
-		return fmt.Errorf("bandwidth %q: want a rate like 10mbit", sh.Bandwidth)
+	if sh.Bandwidth != "" {
+		m := tcRateRe.FindStringSubmatch(sh.Bandwidth)
+		if m == nil {
+			return fmt.Errorf("bandwidth %q: want a rate like 10mbit", sh.Bandwidth)
+		}
+		// tc keeps a rate as whole bytes per second in 64 bits, computed as
+		// here, and refuses one that comes out 0 or does not fit.
+		scale := tcRatePrefix[strings.ToLower(m[2])]
+		if strings.EqualFold(m[3], "bps") {
+			scale *= 8 // tc's bps is bytes per second
+		}
+		bits, _ := strconv.ParseFloat(m[1], 64)
+		if bytes := bits * scale / 8; bytes < 1 || bytes >= 1<<64 {
+			return fmt.Errorf("bandwidth %q: want at least 8bit (1 byte per second) and under 2^64 bytes per second", sh.Bandwidth)
+		}
 	}
 	if len(sh.Scope) != 1 || sh.Scope[0] != ScopeControl {
 		return fmt.Errorf("v0 tc shaping affects all egress traffic; set scope=[%q] to acknowledge",

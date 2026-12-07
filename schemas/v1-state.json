@@ -21,7 +21,7 @@
   },
   "$defs": {
     "selector": {
-      "description": "Either the literal string \"all\" (matches every container in the enclave) or a label-match object: keys are label suffixes (the configured label-prefix is prepended for keys without a dot), values are string/number/array-of-either. Multiple values OR within a key; multiple keys AND across keys.",
+      "description": "Either the literal string \"all\" (matches every container in the enclave) or a label-match object: keys are label suffixes (the configured label-prefix is prepended for keys without a dot), values are string/number/array-of-either. Multiple values OR within a key; multiple keys AND across keys, including a key given both without and with the prefix.",
       "oneOf": [
         { "type": "string", "const": "all" },
         {
@@ -121,7 +121,7 @@
         "delay":     { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?([uU][sS]([eE][cC][sS]?)?|[mM][sS]([eE][cC][sS]?)?|[sS]([eE][cC][sS]?)?)$", "description": "tc time, e.g. \"200ms\" (units us, ms, s)." },
         "jitter":    { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?([uU][sS]([eE][cC][sS]?)?|[mM][sS]([eE][cC][sS]?)?|[sS]([eE][cC][sS]?)?)$", "description": "tc time; requires delay." },
         "loss":      { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?%?$", "description": "Percentage up to 100, e.g. \"5%\"." },
-        "bandwidth": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?([kKmMgGtT][iI]?)?([bB][iI][tT]|[bB][pP][sS])$", "description": "tc rate, e.g. \"10mbit\"." }
+        "bandwidth": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?([kKmMgGtT][iI]?)?([bB][iI][tT]|[bB][pP][sS])$", "description": "tc rate, e.g. \"10mbit\"; at least 8bit (1 byte per second) and under 2^64 bytes per second." }
       },
       "anyOf": [
         { "required": ["delay"] },

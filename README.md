@@ -61,7 +61,8 @@ docker exec disruptoor-test-alpha nc -vz 172.30.0.11 30303
 
 (Selector keys without a dot get the `com.kurtosistech.custom.ethereum-package.`
 prefix, e.g. `{"node-index": "1"}`; the test containers only carry the
-fully-qualified `com.kurtosistech.id` label.)
+fully-qualified `com.kurtosistech.id` label. Naming a label both ways ANDs
+the two like any other keys: a container must carry a value both list.)
 
 Or isolate a single container from **everything else** without enumerating the
 counterparties. The complement of `target` is computed when the state is
