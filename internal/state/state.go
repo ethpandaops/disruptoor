@@ -93,7 +93,9 @@ type Shaping struct {
 // Selector picks a set of containers by label match. The zero value matches
 // nothing. All=true is the universal selector ("everything in this enclave").
 // Match holds label-key → allowed-values (multiple values OR together,
-// multiple keys AND together).
+// multiple keys AND together). A key without a dot and its prefixed form
+// name the same label and AND together too: the label must take a value
+// both list, so different values select nothing.
 type Selector struct {
 	All   bool                `json:"-"`
 	Match map[string][]string `json:"-"`

@@ -86,6 +86,22 @@ func TestQualify(t *testing.T) {
 	assert.Equal(t, "com.example.foo", s.qualify("com.example.foo"))
 }
 
+// A short key and its prefixed form name one label; like any two keys they
+// AND together, whichever order the map yields them in.
+func TestQualifyMatchANDsKeyAliases(t *testing.T) {
+	s := &service{cfg: Config{LabelPrefix: DefaultLabelPrefix}}
+	key := DefaultLabelPrefix + "client-type"
+	validator := map[string]string{key: "validator"}
+	for i := 0; i < 100; i++ {
+		assert.False(t, labelsMatch(s.qualifyMatch(map[string][]string{
+			"client-type": {"validator"}, key: {"execution"},
+		}), validator))
+		assert.True(t, labelsMatch(s.qualifyMatch(map[string][]string{
+			"client-type": {"validator", "beacon"}, key: {"execution", "validator"},
+		}), validator))
+	}
+}
+
 func TestParsePorts(t *testing.T) {
 	tests := []struct {
 		name    string

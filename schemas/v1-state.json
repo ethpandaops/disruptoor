@@ -21,7 +21,7 @@
   },
   "$defs": {
     "selector": {
-      "description": "Either the literal string \"all\" (matches every container in the enclave) or a label-match object: keys are label suffixes (the configured label-prefix is prepended for keys without a dot), values are string/number/array-of-either. Multiple values OR within a key; multiple keys AND across keys.",
+      "description": "Either the literal string \"all\" (matches every container in the enclave) or a label-match object: keys are label suffixes (the configured label-prefix is prepended for keys without a dot), values are string/number/array-of-either. Multiple values OR within a key; multiple keys AND across keys, including a key given both without and with the prefix.",
       "oneOf": [
         { "type": "string", "const": "all" },
         {
