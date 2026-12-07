@@ -334,6 +334,20 @@ func TestStateValidate(t *testing.T) {
 	}
 }
 
+// tc keeps a tbf rate as whole bytes per second in 64 bits and refuses one
+// under 1 byte/s or at least 2^64 bytes/s (iproute2 6.15: `tbf: the "rate"
+// parameter is mandatory.`), so Validate must too.
+func TestValidateBandwidthWithinTCRange(t *testing.T) {
+	for _, bw := range []string{"0bit", "7bit", "0.5bps", "0kbit", "150000000000000000000bit",
+		"18446744073709551616bps", "16777216TiBps"} {
+		err := shapingState(Shaping{Bandwidth: bw}).Validate()
+		assert.ErrorContains(t, err, `bandwidth "`+bw+`": want at least 8bit`)
+	}
+	for _, bw := range []string{"8bit", "1bps", "0.5kibps", "18446744073709549568bps", "16777215.99tibps"} {
+		assert.NoError(t, shapingState(Shaping{Bandwidth: bw}).Validate(), bw)
+	}
+}
+
 func TestPartitionDefaults(t *testing.T) {
 	p := Partition{Name: "x"}
 	assert.True(t, p.IsSymmetric(), "symmetric default is true")
