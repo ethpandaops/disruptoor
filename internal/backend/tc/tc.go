@@ -9,7 +9,10 @@ package tc
 import (
 	"context"
 	"fmt"
+	"errors"
+	"io/fs"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 
@@ -43,7 +46,15 @@ func NewService(logger *slog.Logger, enterer netns.Enterer, recoverTargets func(
 		enterer:        enterer,
 		recoverTargets: recoverTargets,
 		iface:          DefaultIface,
+		gone:           netnsGone,
 	}
+}
+
+// netnsGone reports whether pid's network namespace no longer exists: the
+// container exited, and its qdiscs went with it.
+func netnsGone(pid int) bool {
+	_, err := os.Stat(fmt.Sprintf("/proc/%d/ns/net", pid))
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 type service struct {
@@ -51,6 +62,8 @@ type service struct {
 	enterer        netns.Enterer
 	recoverTargets func(ctx context.Context) ([]discovery.Container, error)
 	iface          string
+	// gone reports whether a container's network namespace no longer exists.
+	gone func(pid int) bool
 
 	mu          sync.Mutex
 	lastTargets []discovery.Container
@@ -232,11 +245,12 @@ func (s *service) delRootBestEffort(ctx context.Context, c discovery.Container) 
 	if err == nil {
 		return true
 	}
-	// tc exits 2 when there's no qdisc to delete on Linux. Exit 1 is tc's
-	// "Cannot find device" or nsenter's missing /proc/<pid>/ns/net: the
-	// container is gone, and its qdisc with it.
+	// tc exits 2 when there's no qdisc to delete on Linux. Exit 1 also
+	// covers failures that leave the qdisc in place (nsenter without
+	// privileges, a container without the interface), so it counts as
+	// clean only when the container's network namespace is gone.
 	exit := runner.ExitCode(err)
-	if exit == 2 || exit == 1 {
+	if exit == 2 || (exit == 1 && s.gone(c.PID)) {
 		return true
 	}
 	s.logger.DebugContext(ctx, "tc qdisc del failed",

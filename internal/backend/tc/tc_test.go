@@ -67,10 +67,26 @@ func TestClearRetriesFailedDelete(t *testing.T) {
 	require.Empty(t, k.qdisc[1])
 }
 
-// A container that is gone (nsenter or tc exit 1) has no qdisc left to delete.
+// A container that is gone (nsenter exits 1, its netns no longer exists) has
+// no qdisc left to delete.
 func TestClearForgetsGoneContainer(t *testing.T) {
 	k, svc := shapeAlpha(t)
+	svc.(*service).gone = func(int) bool { return true }
 
 	k.delErr = exitError(1)
 	require.NoError(t, svc.Clear(context.Background()))
+}
+
+// Exit 1 from a live container (no privileges, no such interface) may leave
+// the qdisc installed, so it is retried rather than forgotten.
+func TestClearRetriesExitOneOnLiveContainer(t *testing.T) {
+	k, svc := shapeAlpha(t)
+	svc.(*service).gone = func(int) bool { return false }
+
+	k.delErr = exitError(1)
+	require.Error(t, svc.Clear(context.Background()))
+
+	k.delErr = nil
+	require.NoError(t, svc.Clear(context.Background()))
+	require.Empty(t, k.qdisc[1])
 }
